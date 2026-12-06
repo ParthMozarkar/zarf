@@ -1,0 +1,281 @@
+---
+title: "Keeping Packages Up to Date with Renovate"
+---
+
+[Renovate](https://docs.renovatebot.com/) opens pull requests when the dependencies of a repository have new versions. A Zarf package definition pins several kinds of dependencies, such as container images, Helm charts, and downloaded files, so Renovate can keep a package current with little manual work.
+
+Renovate has no built-in support for `zarf.yaml`, so it needs [custom regex managers](https://docs.renovatebot.com/modules/manager/regex/) that describe where versions live in a package definition. This page provides a starting configuration for `zarf.dev/v1beta1` packages and covers the Zarf-specific gaps to plan for.
+
+**What you'll learn**
+- Which parts of a package definition Renovate can update
+- A Renovate configuration that detects images, charts, and release assets in `zarf.yaml`
+- How to keep a package's image list in sync when Renovate updates a chart
+- How to test Renovate configuration changes before relying on them
+
+---
+
+## What Renovate can track in a package
+
+| Package field | Example | Renovate datasource |
+| --- | --- | --- |
+| `components[].images[].name` | `ghcr.io/stefanprodan/podinfo:6.4.0` | `docker` |
+| `components[].charts[].helmRepository` | `url` + `version` | `helm` |
+| `components[].charts[].oci` | `oci://ghcr.io/stefanprodan/charts/podinfo` + `ref.tag` | `docker` |
+| `components[].charts[].git` | `url` + `ref.tag` | `git-tags` |
+| `components[].files[].source` | `https://github.com/<owner>/<repo>/releases/download/<tag>/<asset>` | `github-releases` |
+| Anything else | A `# renovate:` comment on the line above the value | any |
+
+Helm values files are handled by Renovate's built-in [`helm-values`](https://docs.renovatebot.com/modules/manager/helm-values/) manager, which updates `image.repository`/`image.tag` style values. By default it only reads files named `values.yaml`; see [Values files](#values-files) to include other names.
+
+---
+
+## Base configuration
+
+Add the following to `renovate.json` at the root of the repository that holds your packages:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Images listed in a component's images",
+      "managerFilePatterns": [
+        "/(^|/)zarf\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "[ \\t]-[ \\t]+(?:name:[ \\t]+)?[\"']?(?<depName>[^\\s\"'@]+?):(?<currentValue>[\\w][\\w.-]{0,127})(?:@(?<currentDigest>sha256:[a-f0-9]{64}))?[\"']?[ \\t]*(?:#[^\\n]*)?(?:\\n|$)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Charts from a Helm repository (helmRepository)",
+      "managerFilePatterns": [
+        "/(^|/)zarf\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "[ \\t]-[ \\t]+name:[ \\t]+[\"']?(?<chartName>[^\\s\"']+)[\"']?[ \\t]*\\n(?:[ \\t]+(?:[\\w-]+:|#)[^\\n]*\\n)*?[ \\t]+helmRepository:[ \\t]*\\n(?:[ \\t]+name:[ \\t]+[\"']?(?<nameBeforeUrl>[^\\s\"']+)[\"']?[ \\t]*\\n)?[ \\t]+url:[ \\t]+[\"']?(?<registryUrl>[^\\s\"']+)[\"']?[ \\t]*\\n(?:[ \\t]+name:[ \\t]+[\"']?(?<nameBeforeVersion>[^\\s\"']+)[\"']?[ \\t]*\\n)?[ \\t]+version:[ \\t]+[\"']?(?<currentValue>[^\\s\"']+)[\"']?(?:[ \\t]*\\n[ \\t]+name:[ \\t]+[\"']?(?<nameAfterVersion>[^\\s\"']+)[\"']?)?"
+      ],
+      "datasourceTemplate": "helm",
+      "depNameTemplate": "{{#if nameBeforeUrl}}{{{nameBeforeUrl}}}{{else}}{{#if nameBeforeVersion}}{{{nameBeforeVersion}}}{{else}}{{#if nameAfterVersion}}{{{nameAfterVersion}}}{{else}}{{{chartName}}}{{/if}}{{/if}}{{/if}}"
+    },
+    {
+      "customType": "regex",
+      "description": "Charts from an OCI registry (oci)",
+      "managerFilePatterns": [
+        "/(^|/)zarf\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "[ \\t]oci:[ \\t]*\\n[ \\t]+url:[ \\t]+[\"']?oci://(?<depName>[^\\s\"']+)[\"']?[ \\t]*\\n[ \\t]+ref:[ \\t]*\\n[ \\t]+tag:[ \\t]+[\"']?(?<currentValue>[^\\s\"']+)[\"']?"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Charts from a Git repository (git) pinned to a tag",
+      "managerFilePatterns": [
+        "/(^|/)zarf\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "[ \\t]git:[ \\t]*\\n[ \\t]+url:[ \\t]+[\"']?(?<depName>[^\\s\"']+)[\"']?[ \\t]*\\n(?:[ \\t]+path:[^\\n]*\\n)?[ \\t]+ref:[ \\t]*\\n[ \\t]+tag:[ \\t]+[\"']?(?<currentValue>[^\\s\"']+)[\"']?"
+      ],
+      "datasourceTemplate": "git-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "Assets downloaded from GitHub releases, such as files[].source",
+      "managerFilePatterns": [
+        "/(^|/)zarf\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "https://github\\.com/(?<depName>[\\w.-]+/[\\w.-]+)/releases/download/(?<currentValue>[^/\\s\"']+)/"
+      ],
+      "datasourceTemplate": "github-releases"
+    },
+    {
+      "customType": "regex",
+      "description": "Any value annotated with a # renovate: comment on the line above",
+      "managerFilePatterns": [
+        "/(^|/)zarf\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "#[ \\t]*renovate:[ \\t]+datasource=(?<datasource>\\S+)[ \\t]+depName=(?<depName>\\S+)(?:[ \\t]+versioning=(?<versioning>\\S+))?(?:[ \\t]+registryUrl=(?<registryUrl>\\S+))?[ \\t]*\\n[ \\t]*[\\w.-]+:[ \\t]+[\"']?(?<currentValue>[^\\s\"']+)"
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Cosign signature and attestation tags are refreshed by zarf dev find-images, not Renovate",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchCurrentValue": "/^sha256-[a-f0-9]{64}\\.(sig|att|sbom)$/",
+      "enabled": false
+    }
+  ]
+}
+```
+
+This configuration was checked with Renovate 45 against the `helm-charts`, `wordpress`, and `argocd` examples in this repository and against a package converted with `zarf dev upgrade`. The patterns avoid inline flags and lookarounds, so they behave the same whether Renovate uses RE2 or falls back to JavaScript regular expressions.
+
+### What each manager expects
+
+The managers match the layout written by `zarf dev upgrade` and used in the Zarf examples:
+
+- **Images** must include a tag, for example `ghcr.io/stefanprodan/podinfo:6.4.0`. A digest after the tag (`:6.4.0@sha256:...`) is updated together with the tag. Images without a tag, such as `busybox`, are skipped.
+- **Helm repository charts** must list `helmRepository` before any list fields of the chart (such as `valuesFiles`), with `url` before `version`. `helmRepository.name` may appear anywhere in that block; when it is omitted, the chart's `name` is used as the chart to look up.
+- **OCI charts** must use `ref.tag`. Charts pinned with `ref.digest` are not updated.
+- **Git charts** must use `ref.tag`. `path` may appear before or after `ref`. Charts that track a `branch` or `commit` are not updated.
+- **GitHub release assets** are matched anywhere in `zarf.yaml`. A [GitHub token](https://docs.renovatebot.com/getting-started/running/#githubcom-token-for-changelogs-and-tools) is required to look up GitHub releases; the hosted Mend Renovate app provides one.
+
+### Annotating values the managers do not match
+
+For any value the managers above do not detect, add a `# renovate:` comment on the line directly above it. The comment names the [datasource](https://docs.renovatebot.com/modules/datasource/) and the dependency to look up:
+
+```yaml
+charts:
+  - name: podinfo
+    valuesFiles:
+      - path: values.yaml
+    helmRepository:
+      url: https://stefanprodan.github.io/podinfo
+      name: podinfo
+      # renovate: datasource=helm depName=podinfo registryUrl=https://stefanprodan.github.io/podinfo
+      version: 6.4.0
+```
+
+The comment also accepts an optional `versioning=` before `registryUrl=` for dependencies that do not follow SemVer.
+
+Do not place `# renovate:` comments inside an `images` list. `zarf dev find-images --update` rewrites that list and removes comments within it.
+
+---
+
+## Keeping images in sync with charts
+
+Renovate updates the version of a chart, but it cannot know which images the new chart version uses. If a component lists the images for a chart, a chart update without an image update produces a package that is missing images at deploy time.
+
+`zarf dev find-images --update` templates the charts and manifests in a package and rewrites each component's `images` list to match, including cosign signature tags. Run it on every Renovate branch that changes a package. The following GitHub Actions workflow does this and pushes the result back to the Renovate branch:
+
+```yaml
+# .github/workflows/renovate-find-images.yaml
+name: Update images on Renovate branches
+
+on:
+  pull_request:
+    paths:
+      - "**/zarf.yaml"
+
+permissions:
+  contents: write
+
+jobs:
+  find-images:
+    # Only run for Renovate branches in this repository, never for forks.
+    if: startsWith(github.head_ref, 'renovate/') && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the Renovate branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}
+
+      - name: Install Zarf
+        uses: zarf-dev/setup-zarf@10e539efed02f75ec39eb8823e22a5c795f492ae # v1.0.1
+
+      - name: Update images for each changed package
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          for file in $(git diff --name-only FETCH_HEAD -- 'zarf.yaml' '**/zarf.yaml'); do
+            zarf dev find-images "$(dirname "$file")" --update
+          done
+
+      - name: Push the updated image lists
+        run: |
+          if git diff --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore: update images with zarf dev find-images"
+          git push
+```
+
+Renovate stops rebasing a branch once someone else has committed to it. Tell Renovate to ignore the workflow's commits so it keeps managing the branch:
+
+```json
+{
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"]
+}
+```
+
+Review the image changes in each pull request. `find-images` adds every image the templated chart references, which can include images used only by Helm test hooks.
+
+If you [self-host Renovate](https://docs.renovatebot.com/self-hosted-configuration/), you can instead run `zarf dev find-images --update` as a [`postUpgradeTasks`](https://docs.renovatebot.com/configuration-options/#postupgradetasks) command. The command must be allowed in the global `allowedCommands` option and Zarf must be installed where Renovate runs.
+
+---
+
+## Grouping updates
+
+A single application often appears in several places: the chart, the images list, and values files. Group these updates so they land in one pull request and the package is never half updated:
+
+```json
+{
+  "packageRules": [
+    {
+      "description": "Update everything in the podinfo package together",
+      "matchFileNames": ["packages/podinfo/**"],
+      "groupName": "podinfo package"
+    }
+  ]
+}
+```
+
+See Renovate's [`packageRules`](https://docs.renovatebot.com/configuration-options/#packagerules) documentation for other ways to group, schedule, or automerge updates.
+
+---
+
+## Gaps to plan for
+
+- **File checksums.** When Renovate updates a `files[].source` URL, it does not update the matching `files[].checksum`. `zarf package create` then fails with a checksum mismatch, which is the safe outcome. Update the checksum in the same pull request, for example with `zarf dev sha256sum <url>`.
+- **Package version.** Renovate does not change `metadata.version`. Bump it as part of your release process if a dependency update should produce a new package version.
+- **Templates and imported components.** The managers above only read files named `zarf.yaml`. Add patterns for other package files, such as `zarf.tpl.yaml` used with `zarf dev template` or local component files imported with `import.local`, to `managerFilePatterns`. Values supplied through template placeholders like `[[ .VERSION ]]` cannot be detected; annotate where they are set instead.
+- **Private registries.** Renovate needs credentials to look up images and charts in private registries. Configure them with [`hostRules`](https://docs.renovatebot.com/configuration-options/#hostrules); Renovate's [private packages guide](https://docs.renovatebot.com/getting-started/private-packages/) covers how to provide the credentials securely.
+- **v1alpha1 packages.** The managers on this page target `zarf.dev/v1beta1`, where chart sources are nested under `helmRepository`, `oci`, and `git`. For `v1alpha1` packages, the [UDS Common Renovate configuration](https://github.com/defenseunicorns/uds-common/blob/main/config/renovate.json5) includes managers for the older layout. Consider [migrating to v1beta1](/best-practices/v1alpha1-to-v1beta1/).
+
+### Values files
+
+To let the `helm-values` manager read values files that are not named `values.yaml`, extend its file patterns:
+
+```json
+{
+  "helm-values": {
+    "managerFilePatterns": ["/(^|/)values/.+\\.ya?ml$/"]
+  }
+}
+```
+
+---
+
+## Testing configuration changes
+
+Renovate configuration errors fail quietly: a pattern that matches nothing produces no pull requests. Check changes before merging them. Running Renovate locally requires Node.js 24 or later.
+
+1. Validate the configuration file:
+
+   ```bash
+   npx --package renovate -- renovate-config-validator renovate.json
+   ```
+
+2. Run Renovate against a local clone to see what it detects, without opening pull requests:
+
+   ```bash
+   LOG_LEVEL=debug npx renovate --platform=local --dry-run=lookup
+   ```
+
+   The `packageFiles with updates` entry in the output lists every dependency Renovate found in each `zarf.yaml`, with the updates it would propose.
+
+3. If several repositories extend a shared configuration preset, test changes to the preset on a fork first. A broken preset on a default branch affects every repository that extends it.
